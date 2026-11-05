@@ -353,3 +353,16 @@ it("a starting task can be stopped before its native session identity becomes av
   emit({ status: "cancelled" });
   await screen.findByText("任务已结束，未建立原生会话。可新建会话继续。");
 });
+
+it("saves a composed draft when composition ends without another text change", async () => {
+  await mount(); await chooseModel(); await screen.findByText("草稿已保存");
+  const area = screen.getByRole("textbox", { name: "回复 Pi" });
+  fireEvent.compositionStart(area);
+  fireEvent.change(area, { target: { value: "中文组合完成后自动保存" } });
+  fireEvent.keyDown(area, { key: "Enter", isComposing: true });
+  expect(posts).toHaveLength(0);
+  fireEvent.compositionEnd(area, { data: "中文组合完成后自动保存" });
+  await waitFor(() => expect(drafts.get(JSON.stringify({ projectId: "project", sessionId: null }))?.draft?.text).toBe("中文组合完成后自动保存"));
+  expect((area as HTMLTextAreaElement).value).toBe("中文组合完成后自动保存");
+  expect(posts).toHaveLength(0);
+});

@@ -136,7 +136,7 @@ function PersistentComposer({ session: c, confirmed, onChoose, target, scope }: 
       <textarea ref={area} id="native-prompt" aria-label="回复 Pi" value={text} rows={2} maxLength={32768}
         placeholder={running ? "正在执行，你可以先准备下一条消息" : "回复 Pi，Enter 发送，Shift+Enter 换行"}
         className="block w-full resize-none bg-transparent font-read text-[16px] leading-relaxed outline-none placeholder:text-muted-foreground/80"
-        onChange={e => change(e.target.value)} onCompositionStart={() => { composing.current = true; draft.composing(true); }} onCompositionEnd={e => { composing.current = false; if (e.currentTarget.value !== text) change(e.currentTarget.value); draft.composing(false); applySuggestion(); }}
+        onChange={e => change(e.target.value)} onCompositionStart={() => { composing.current = true; draft.composing(true); }} onCompositionEnd={e => { composing.current = false; if (e.currentTarget.value !== text) change(e.currentTarget.value); draft.composing(false); applySuggestion(); flush.current(); }}
         onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !composing.current) { e.preventDefault(); void send(); } }} />
       <div className="mt-2 flex flex-wrap items-center gap-1">
         <Tip label="文件引用将在后续接入"><span><Button type="button" size="icon" variant="ghost" className="size-8 rounded-full" disabled aria-label="引用文件暂不可用"><AtSign className="size-4" /></Button></span></Tip>
