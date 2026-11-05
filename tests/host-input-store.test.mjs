@@ -321,3 +321,16 @@ test("10000 authoritative shards permit existing edits; a new shard is refused b
   assert.equal(edited.draft.text, "existing edits remain available");
   assert.equal((await fs.readdir(path.join(loaded.root, "drafts"))).length, INPUT_LIMITS.shards);
 });
+
+
+test("lost draft save ACK only confirms the exact immediate successor without writing again", async t => {
+  const f = await fixture(t), input = content("lost-save", { delivery: "prompt", text: "同一份完整草稿" });
+  const saved = await f.store.saveDraft(scope, input, { expectedRevision: 0 });
+  const before = await f.read("draft");
+  assert.deepEqual(await f.store.saveDraft(scope, input, { expectedRevision: 0 }), saved);
+  assert.equal(await f.read("draft"), before);
+  await assert.rejects(f.store.saveDraft(scope, { ...input, text: "不同内容" }, { expectedRevision: 0 }), { code: "INPUT_REVISION_CONFLICT" });
+  await f.store.saveDraft(scope, input, { expectedRevision: 1 });
+  await assert.rejects(f.store.saveDraft(scope, input, { expectedRevision: 0 }), { code: "INPUT_REVISION_CONFLICT" });
+  await assert.rejects(f.store.saveDraft(scope, input, { expectedRevision: -1 }), { code: "INPUT_REVISION_INVALID" });
+});

@@ -194,6 +194,15 @@ export class HostInputStore {
     const target = structuredClone(validateInputScope(scope)), content = structuredClone(validateInputContent(input)), cas = { ...options };
     return this.#serial(async () => {
       const shard = /** @type {Draft} */ (await this.#read("draft", target));
+      // Confirm only this exact save's immediate successor after a lost ACK.
+      // A later same-text edit is another version and must still conflict.
+      if (Number.isSafeInteger(cas.expectedRevision) && cas.expectedRevision >= 0 && shard.revision === cas.expectedRevision + 1
+        && shard.draft?.inputId === content.inputId && shard.draft.contentDigest === inputDigest(target, content)) {
+        this.#checkIdentity(target, content.inputId);
+        const queue = /** @type {Queue} */ (await this.#read("queue", target));
+        if (queue.items.some((item) => item.inputId === content.inputId)) throw inputError("INPUT_ALREADY_QUEUED");
+        return shard;
+      }
       this.#compare(shard, cas); this.#checkIdentity(target, content.inputId);
       const queue = /** @type {Queue} */ (await this.#read("queue", target));
       if (queue.items.some((item) => item.inputId === content.inputId)) throw inputError("INPUT_ALREADY_QUEUED");

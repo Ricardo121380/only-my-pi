@@ -125,6 +125,9 @@ export function useNativeSession() {
     const running = projectTasks.find(t => t.sessionId === s.sessionId && isTaskActive(t.status));
     navigate(projectId, running?.taskId ?? null, running ? "" : s.sessionKey);
   }
+  function viewTask(result: HostTask) {
+    navigate(result.projectId, result.taskId); setTask(result);
+  }
   async function stop() {
     if (!visibleTask || cancelling.current.has(visibleTask.taskId)) return;
     cancelling.current.add(visibleTask.taskId); setTask({ ...visibleTask, status: "cancelling" });
@@ -143,6 +146,6 @@ export function useNativeSession() {
     if (window.matchMedia?.("(max-width: 759px)").matches) setNavigationOpen(true); else setCollapsed(value => !value);
   }
   function suggest(text: string) { setSuggestion({ id: crypto.randomUUID(), text }); }
-  return { projectId, taskId, selectedKey, host, snapshot, task, setTask, setError, connection, connected, account, history, appearance, setAppearance, settingsOpen, setSettingsOpen, detailsOpen, setDetailsOpen, navigationOpen, setNavigationOpen, collapsed, suggestion, armed, setArmed, composerVersion, pending, acknowledged, reconciling, submissionNotice, addOpen, setAddOpen, projectPath, setProjectPath, addError, adding, scroller, follow, setFollow, project, projectTasks, visibleTask, taskLoading, selectedSession, currentSummary, sessionRunning, messages, sessionTitle, lookup, dispatch, send, navigate, openSession, stop, addProject, historyReady, title, toggleNavigation, suggest, sending };
+  return { projectId, taskId, selectedKey, host, snapshot, task, setTask, setError, connection, connected, account, history, appearance, setAppearance, settingsOpen, setSettingsOpen, detailsOpen, setDetailsOpen, navigationOpen, setNavigationOpen, collapsed, suggestion, armed, setArmed, composerVersion, pending, acknowledged, reconciling, submissionNotice, addOpen, setAddOpen, projectPath, setProjectPath, addError, adding, scroller, follow, setFollow, project, projectTasks, visibleTask, taskLoading, selectedSession, currentSummary, sessionRunning, messages, sessionTitle, lookup, dispatch, send, navigate, openSession, viewTask, stop, addProject, historyReady, title, toggleNavigation, suggest, sending };
 }
 export type NativeSession = ReturnType<typeof useNativeSession>;

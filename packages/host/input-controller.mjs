@@ -212,7 +212,7 @@ export class HostInputController extends EventEmitter {
   async #submitPrompt(command, scope, authorized) {
     const originalId = command.input.inputId;
     const boundId = scope.sessionId === null ? createHash("sha256").update(JSON.stringify(["new-session-input-v1", command.requestId, scope.projectId, originalId])).digest("hex") : originalId;
-    const submission = { inputId: boundId, originDraftInputId: originalId, originDraftSessionId: scope.sessionId };
+    const submission = { inputId: boundId, originDraftInputId: originalId, originDraftSessionId: scope.sessionId, originDraftContentDigest: inputDigest(scope, command.input) };
     const start = { type: "startTask", requestId: command.requestId, projectId: scope.projectId, accountId: command.input.binding.accountId,
       model: command.input.binding.modelId, thinkingLevel: command.input.binding.thinking, mode: command.input.binding.mode, prompt: command.input.text,
       ...(command.target.sessionKey === null ? {} : { resumeSessionKey: command.target.sessionKey }) };
@@ -237,7 +237,11 @@ export class HostInputController extends EventEmitter {
       }
       return /** @type {RecordV1} */ (dispatched.items.find((item) => item.inputId === boundId));
     }) };
-    if (this.tasks.requests.has(command.requestId)) return this.tasks.start(start, options);
+    if (this.tasks.requests.has(command.requestId)) {
+      const prior = this.tasks.tasks.get(this.tasks.requests.get(command.requestId));
+      if (command.input.materialSnapshotIds.length || command.input.binding.resourceRevision !== prior?.resourceRevision) throw inputError("REQUEST_ID_CONFLICT");
+      return this.tasks.start(start, options);
+    }
     const draft = await this.store.readDraft(scope);
     if (draft.revision !== command.expectedRevision || draft.draft?.revision !== command.expectedInputRevision) throw inputError("INPUT_REVISION_CONFLICT");
     if (draft.draft.inputId !== originalId || draft.draft.contentDigest !== inputDigest(scope, command.input) || !command.input.text.trim()) throw inputError("INPUT_CONTENT_INVALID", 400);

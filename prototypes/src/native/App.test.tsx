@@ -3,12 +3,14 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import NativeApp from "./App";
 import { ApprovalDock } from "./Conversation";
 import { TooltipProvider } from "../components/ui/tooltip";
-import type { HostSnapshot, HostTask } from "../../../packages/host/contracts";
+import { createHash } from "node:crypto";
+import type { HostSnapshot, HostTask, DraftShardV1, InputCommandV1, InputScopeV1, InputContentV1 } from "../../../packages/host/contracts";
 import { useNativeSession } from "../../../webui/src/shared/useNativeSession";
 
+const inputDigest = (scope: InputScopeV1, input: InputContentV1) => `sha256:${createHash("sha256").update(JSON.stringify([scope, input])).digest("hex")}`;
 const project = { projectId: "project", name: "真实项目", path: "/fixture", available: true };
 const session = { sessionKey: "history-key", sessionId: "session", projectId: "project", name: "原生会话", timestamp: "", readOnly: true };
-const snapshot: HostSnapshot = { protocol: 2, version: "phase2-v1", epoch: "b2-fixture", seq: 1, indexing: false, runtime: { stackId: "fixture", sourceCommit: null }, capabilities: { minimal: true, controlled: true, inspector: { protocol: 1 } }, projects: [project], tasks: [], diagnostics: [] };
+const snapshot: HostSnapshot = { protocol: 2, version: "phase2-v1", epoch: "b2-fixture", seq: 1, indexing: false, runtime: { stackId: "fixture", sourceCommit: null }, capabilities: { minimal: true, controlled: true, inspector: { protocol: 1 }, inputs: { protocol: 1, materials: false, resourceRevision: 0 } }, projects: [project], tasks: [], diagnostics: [] };
 const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status });
 class Socket {
   static all: Socket[] = [];
@@ -17,9 +19,33 @@ class Socket {
   constructor() { Socket.all.push(this); }
 }
 let posts: Record<string, unknown>[], task: HostTask, sequence: number;
+let drafts: Map<string, DraftShardV1>;
+function scopeFor(command: InputCommandV1) { return { projectId: command.target.projectId, sessionId: "taskId" in command.target || command.target.sessionKey ? "session" : null }; }
+function startInput(command: Extract<InputCommandV1, { type: "submitPrompt" }>) {
+  const scope = scopeFor(command);
+  task = { ...task, requestId: command.requestId, inputId: command.input.inputId, originDraftInputId: command.input.inputId, originDraftSessionId: scope.sessionId,
+    originDraftContentDigest: inputDigest(scope, command.input), projectId: scope.projectId, prompt: command.input.text, model: command.input.binding.modelId,
+    accountId: command.input.binding.accountId, mode: command.input.binding.mode, thinkingLevel: command.input.binding.thinking, resourceRevision: 0,
+    messages: [{ id: "user", role: "user", text: command.input.text }] };
+  const draft = drafts.get(JSON.stringify(scope)); if (draft) drafts.set(JSON.stringify(scope), { ...draft, revision: draft.revision + 1, draft: null });
+  return task;
+}
+function inputResponse(command: InputCommandV1) {
+  const scope = scopeFor(command), key = JSON.stringify(scope);
+  const draft = drafts.get(key) ?? { schemaVersion: 1 as const, kind: "draft" as const, scope, revision: 0, draft: null };
+  if (command.type === "getInputs") return json({ protocol: 1, admission: "ready", draft, queue: { schemaVersion: 1, kind: "queue", scope, revision: 0, items: [] } });
+  if (command.type === "saveDraft") {
+    if (draft.revision !== command.expectedRevision) return json({ code: "INPUT_REVISION_CONFLICT" }, 409);
+    const saved: DraftShardV1 = { ...draft, revision: draft.revision + 1, draft: { ...command.input, ...scope, schemaVersion: 1, revision: 1, taskId: null, state: "draft", consumedEntryId: null, pauseReason: null, contentDigest: inputDigest(scope, command.input), createdAt: "", updatedAt: "" } };
+    drafts.set(key, saved); return json(saved);
+  }
+  if (command.type === "clearDraft") { const saved = { ...draft, revision: draft.revision + (draft.draft ? 1 : 0), draft: null }; drafts.set(key, saved); return json(saved); }
+  if (command.type === "submitPrompt") { posts.push(command as unknown as Record<string, unknown>); return json(startInput(command)); }
+  return json({ code: "INPUT_REVISION_CONFLICT" }, 409);
+}
 let override: (url: URL, init?: RequestInit) => Promise<Response> | undefined;
 beforeEach(() => {
-  sessionStorage.clear(); localStorage.clear(); Socket.all = []; posts = []; sequence = 1; override = () => undefined;
+  sessionStorage.clear(); localStorage.clear(); Socket.all = []; posts = []; sequence = 1; override = () => undefined; drafts = new Map();
   task = { taskId: "task", requestId: "request", projectId: "project", accountId: "cli-readonly", model: "fixture/one", prompt: "read project", mode: "controlled", access: "inspect", status: "running", sessionId: "session", messages: [], createdAt: "2026-11-04T00:00:00Z", updatedAt: "2026-11-04T00:00:00Z" };
   vi.stubGlobal("WebSocket", Socket);
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
@@ -37,6 +63,7 @@ beforeEach(() => {
     if (url.pathname === "/api/file") return json({ path: url.searchParams.get("path"), text: "export const total = 597;", bytes: 25, version: "sha256:fixture" });
     if (url.pathname === "/api/diff") return json({ available: true, text: "", truncated: false });
     if (url.pathname === "/api/task") return json(task);
+    if (url.pathname === "/api/input-command") return inputResponse(JSON.parse(String(init?.body)));
     if (url.pathname === "/api/command") {
       const body = JSON.parse(String(init?.body)); posts.push(body);
       if (body.type === "startTask") task = { ...task, ...body, messages: [{ id: "user", role: "user", text: body.prompt }] };
@@ -60,6 +87,7 @@ async function chooseModel() {
   if (account.value !== "cli-readonly") fireEvent.change(account, { target: { value: "cli-readonly" } });
   await screen.findByRole("option", { name: "本地模型" });
   fireEvent.change(screen.getByLabelText("模型"), { target: { value: "fixture/one" } });
+  fireEvent.change(screen.getByLabelText("推理强度"), { target: { value: "off" } });
   fireEvent.click(screen.getByRole("button", { name: "完成选择" }));
 }
 function emit(changes: Partial<HostTask>) {
@@ -78,7 +106,7 @@ it("B2 reads native history without executing, then requires explicit model and 
   fireEvent.click(screen.getByRole("button", { name: "继续会话" }));
   fireEvent.click(screen.getByRole("button", { name: "发送" }));
   await waitFor(() => expect(posts).toHaveLength(1));
-  expect(posts[0]).toMatchObject({ type: "startTask", projectId: "project", accountId: "cli-readonly", model: "fixture/one", resumeSessionKey: "history-key", prompt: "continue", mode: "readonly" });
+  expect(posts[0]).toMatchObject({ type: "submitPrompt", target: { projectId: "project", sessionKey: "history-key" }, input: { text: "continue", binding: { accountId: "cli-readonly", modelId: "fixture/one", mode: "readonly" } } });
 });
 
 it("B2 consumes real stream/tool/approval state and waits for Host stop confirmation", async () => {
@@ -115,10 +143,16 @@ it("reselecting the current account keeps its models available for an explicit c
 
 it("B2 keeps a new conversation draft when an older submission is accepted late", async () => {
   let resolve!: (value: Response) => void;
-  override = (url, init) => url.pathname === "/api/command" ? (posts.push(JSON.parse(String(init?.body))), new Promise(r => { resolve = r; })) : undefined;
+  override = (url, init) => {
+    if (url.pathname !== "/api/input-command") return undefined;
+    const command = JSON.parse(String(init?.body));
+    if (command.type !== "submitPrompt") return undefined;
+    posts.push(command); startInput(command); return new Promise(r => { resolve = r; });
+  };
   await mount(); await chooseModel();
   fireEvent.change(screen.getByRole("textbox", { name: "回复 Pi" }), { target: { value: "old" } });
   fireEvent.click(screen.getByRole("button", { name: "发送" }));
+  await waitFor(() => expect(posts).toHaveLength(1));
   fireEvent.click(screen.getByRole("button", { name: "新建会话" }));
   fireEvent.change(screen.getByRole("textbox", { name: "回复 Pi" }), { target: { value: "新的草稿" } });
   await act(async () => resolve(json(task)));
@@ -164,13 +198,14 @@ it("a reconciled submission releases its pending POST before another conversatio
   let resolveFirst!: (value: Response) => void;
   let firstTask: HostTask;
   override = (url, init) => {
-    if (url.pathname !== "/api/command") return undefined;
-    const body = JSON.parse(String(init?.body)); posts.push(body);
+    if (url.pathname !== "/api/input-command") return undefined;
+    const body = JSON.parse(String(init?.body)); if (body.type !== "submitPrompt") return undefined;
+    posts.push(body);
     if (posts.length === 1) {
-      firstTask = task = { ...task, ...body, status: "succeeded" };
+      firstTask = task = { ...startInput(body), status: "succeeded" };
       return new Promise(resolve => { resolveFirst = resolve; });
     }
-    return Promise.resolve(json({ ...task, ...body, taskId: "second-task", status: "running" }));
+    return Promise.resolve(json({ ...startInput(body), taskId: "second-task", status: "running" }));
   };
   await mount(); await chooseModel();
   fireEvent.change(screen.getByRole("textbox", { name: "回复 Pi" }), { target: { value: "first" } });
@@ -184,7 +219,7 @@ it("a reconciled submission releases its pending POST before another conversatio
   fireEvent.click(screen.getByRole("button", { name: "发送" }));
   try {
     await waitFor(() => expect(posts).toHaveLength(2));
-    expect(posts[1].prompt).toBe("second");
+    expect(posts[1]).toMatchObject({ input: { text: "second" } });
     expect(posts[1].requestId).not.toBe(posts[0].requestId);
   } finally { await act(async () => resolveFirst(json(firstTask!))); }
 });
@@ -220,7 +255,9 @@ it("a rejected supplement preserves its error but fresh empty queue readback unl
   override = (url, init) => {
     if (url.pathname !== "/api/input-command") return undefined;
     const command = JSON.parse(String(init?.body));
+    if (["saveDraft", "clearDraft", "submitPrompt"].includes(command.type)) return undefined;
     if (command.type !== "getInputs") { rejected++; return Promise.resolve(json({ code: "INPUT_REVISION_CONFLICT" }, 409)); }
+    if (!("taskId" in command.target)) return undefined;
     if (rejected) return new Promise(resolve => { finishRead = resolve; });
     const scope = { projectId: "project", sessionId: "session" };
     return Promise.resolve(json({ protocol: 1, admission: "ready", draft: { schemaVersion: 1, kind: "draft", scope, revision: 0, draft: null }, queue: { schemaVersion: 1, kind: "queue", scope, revision: 1, items: [] } }));
@@ -229,7 +266,7 @@ it("a rejected supplement preserves its error but fresh empty queue readback unl
   act(() => Socket.all.at(-1)!.onmessage?.({ data: JSON.stringify({ type: "snapshot", ...inputSnapshot }) }));
   await chooseModel(); fireEvent.change(screen.getByRole("textbox", { name: "回复 Pi" }), { target: { value: "read project" } }); fireEvent.click(screen.getByRole("button", { name: "发送" }));
   await waitFor(() => expect(posts).toHaveLength(1)); emit({ resourceRevision: 0, thinkingLevel: "off" });
-  fireEvent.change(screen.getByRole("textbox", { name: "回复 Pi" }), { target: { value: "supplement" } });
+  fireEvent.change(await screen.findByRole("textbox", { name: "回复 Pi" }), { target: { value: "supplement" } });
   await waitFor(() => expect((screen.getByRole("button", { name: "即时补充" }) as HTMLButtonElement).disabled).toBe(false));
   fireEvent.click(screen.getByRole("button", { name: "即时补充" }));
   await screen.findByText("队列已被其他操作更新，编辑内容已保留。请先核对当前版本。");
@@ -241,4 +278,78 @@ it("a rejected supplement preserves its error but fresh empty queue readback unl
   await waitFor(() => expect((screen.getByRole("button", { name: "继续会话" }) as HTMLButtonElement).disabled).toBe(false));
   screen.getByText("队列已被其他操作更新，编辑内容已保留。请先核对当前版本。");
   expect(rejected).toBe(1); expect(posts).toHaveLength(1);
+});
+
+
+it("restores the current project's unsent draft after a page remount", async () => {
+  const first = await mount(); await chooseModel();
+  fireEvent.change(screen.getByRole("textbox", { name: "回复 Pi" }), { target: { value: "刷新后仍应保留的草稿" } });
+  first.unmount();
+  await mount();
+  await waitFor(() => expect((screen.getByRole("textbox", { name: "回复 Pi" }) as HTMLTextAreaElement).value).toBe("刷新后仍应保留的草稿"));
+  expect(posts).toHaveLength(0);
+});
+
+it("requires an explicit thinking level instead of guessing Pi's ambient default", async () => {
+  await mount();
+  fireEvent.click(screen.getByRole("button", { name: "选择账号与模型" }));
+  fireEvent.change(await screen.findByLabelText("账号"), { target: { value: "cli-readonly" } });
+  await screen.findByRole("option", { name: "本地模型" });
+  fireEvent.change(screen.getByLabelText("模型"), { target: { value: "fixture/one" } });
+  fireEvent.click(screen.getByRole("button", { name: "完成选择" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "回复 Pi" }), { target: { value: "keep the model choice explicit" } });
+  expect((screen.getByRole("button", { name: "发送" }) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: "请选择本次输入的思考强度" }));
+  fireEvent.change(screen.getByLabelText("推理强度"), { target: { value: "high" } });
+  fireEvent.click(screen.getByRole("button", { name: "完成选择" }));
+  fireEvent.click(screen.getByRole("button", { name: "发送" }));
+  await waitFor(() => expect(posts).toHaveLength(1));
+  expect(posts[0]).toMatchObject({ input: { binding: { thinking: "high" } } });
+});
+
+it("editing a recovered draft retains its binding until the new choice is confirmed", async () => {
+  await mount(); await chooseModel();
+  fireEvent.click(screen.getByRole("button", { name: /原生会话.*查看历史/ }));
+  await screen.findByText("原生历史正文");
+  inputResponse({ type: "saveDraft", target: { projectId: "project", sessionKey: null }, expectedRevision: 0, input: { inputId: "recovered", delivery: "prompt", text: "原草稿", materialSnapshotIds: [], binding: { accountId: "cli-readonly", modelId: "fixture/one", thinking: "high", mode: "readonly", resourceRevision: 0 } } });
+  fireEvent.click(screen.getByRole("button", { name: "新建会话" }));
+  await waitFor(() => expect((screen.getByRole("textbox", { name: "回复 Pi" }) as HTMLTextAreaElement).value).toBe("原草稿"));
+  fireEvent.change(screen.getByRole("textbox", { name: "回复 Pi" }), { target: { value: "保留绑定后编辑" } });
+  await waitFor(() => expect(drafts.get(JSON.stringify({ projectId: "project", sessionId: null }))?.draft?.text).toBe("保留绑定后编辑"));
+  expect(drafts.get(JSON.stringify({ projectId: "project", sessionId: null }))?.draft?.binding.thinking).toBe("high");
+  expect(posts).toHaveLength(0);
+});
+
+it("manual save reconciliation unlocks the composer while the old save POST is still hung", async () => {
+  let finish!: (value: Response) => void, saved!: Response;
+  override = (url, init) => {
+    if (url.pathname !== "/api/input-command") return undefined;
+    const command = JSON.parse(String(init?.body));
+    if (command.type !== "saveDraft" || finish) return undefined;
+    saved = inputResponse(command); return new Promise(resolve => { finish = resolve; });
+  };
+  await mount(); await chooseModel();
+  fireEvent.change(screen.getByRole("textbox", { name: "回复 Pi" }), { target: { value: "one acknowledged input" } });
+  fireEvent.click(screen.getByRole("button", { name: "发送" }));
+  await waitFor(() => expect(finish).toBeTypeOf("function"));
+  fireEvent.click(screen.getByRole("button", { name: "核对草稿" }));
+  await waitFor(() => expect((screen.getByRole("button", { name: "发送" }) as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(screen.getByRole("button", { name: "发送" }));
+  await waitFor(() => expect(posts).toHaveLength(1));
+  await act(async () => finish(saved));
+  expect(posts).toHaveLength(1);
+});
+
+it("a starting task can be stopped before its native session identity becomes available", async () => {
+  task = { ...task, status: "starting", sessionId: null };
+  await mount(); await chooseModel();
+  fireEvent.change(screen.getByRole("textbox", { name: "回复 Pi" }), { target: { value: "slow native startup" } });
+  fireEvent.click(screen.getByRole("button", { name: "发送" }));
+  await screen.findByText("正在确认会话输入范围…");
+  expect(screen.queryByRole("textbox", { name: "回复 Pi" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "停止" }));
+  await waitFor(() => expect(posts[1]).toEqual({ type: "cancelTask", taskId: "task" }));
+  expect((screen.getByRole("button", { name: "正在停止" }) as HTMLButtonElement).disabled).toBe(true);
+  emit({ status: "cancelled" });
+  await screen.findByText("任务已结束，未建立原生会话。可新建会话继续。");
 });
