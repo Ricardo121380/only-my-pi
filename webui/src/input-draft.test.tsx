@@ -185,7 +185,10 @@ it("a cleared recovery copy cannot be resurrected by the old mount's save ACK", 
 it("confirmed-but-not-yet-cleared source drafts stay acknowledged after another remount", async () => {
   const view = await mount(); act(() => view.result.current.change("already submitted"));
   await act(async () => { await view.result.current.submit(binding); });
-  expect(view.result.current.accepted).not.toBeNull(); expect(saved.draft?.text).toBe("already submitted"); view.unmount();
+  expect(view.result.current.accepted).not.toBeNull();
+  await act(async () => { await view.result.current.save(binding); });
+  expect(saved.draft?.text).toBe("already submitted");
+  expect(posts.filter(c => c.type === "saveDraft")).toHaveLength(1); view.unmount();
   const again = await mount(); expect(again.result.current.text).toBe("");
   expect(posts.filter(c => c.type === "submitPrompt")).toHaveLength(1);
 });

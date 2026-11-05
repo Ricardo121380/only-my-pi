@@ -366,3 +366,25 @@ it("saves a composed draft when composition ends without another text change", a
   expect((area as HTMLTextAreaElement).value).toBe("中文组合完成后自动保存");
   expect(posts).toHaveLength(0);
 });
+
+it("leaving an acknowledged task preserves its unconsumed source draft", async () => {
+  const key = JSON.stringify({ projectId: "project", sessionId: null });
+  override = (url, init) => {
+    if (url.pathname !== "/api/input-command") return undefined;
+    const command = JSON.parse(String(init?.body));
+    if (command.type !== "submitPrompt") return undefined;
+    const source = drafts.get(key)!;
+    posts.push(command); task = { ...startInput(command), status: "starting", sessionId: null };
+    drafts.set(key, source); return Promise.resolve(json(task));
+  };
+  await mount(); await chooseModel();
+  fireEvent.change(screen.getByRole("textbox", { name: "回复 Pi" }), { target: { value: "尚未消费的完整原稿" } });
+  fireEvent.click(screen.getByRole("button", { name: "发送" }));
+  await screen.findByText("正在确认会话输入范围…");
+  expect(drafts.get(key)?.draft?.text).toBe("尚未消费的完整原稿");
+  fireEvent.click(screen.getByRole("button", { name: "新建会话" }));
+  await screen.findByText(/这份原稿已有提交记录/);
+  expect((screen.getByRole("textbox", { name: "回复 Pi" }) as HTMLTextAreaElement).value).toBe("");
+  expect(drafts.get(key)?.draft?.text).toBe("尚未消费的完整原稿");
+  expect(posts).toHaveLength(1);
+});

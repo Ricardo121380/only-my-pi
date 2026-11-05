@@ -210,6 +210,9 @@ export function useInputDraft(target: InputTargetV1, scope: InputScopeV1, connec
     if (writer.current && writeDone.current) { try { await writeDone.current; } catch { return; } await Promise.resolve(); }
     const original = current.current;
     if (!original || pending.current || writer.current || conflicted.current || !admitted.current || !online.current || composing.current) return;
+    // A task ACK clears only the editor. Until Pi consumes the source, a
+    // cleanup flush must preserve that recovery copy unless the user edits.
+    if (!local.current.dirty && original.draft?.inputId === submittedInput.current) return original;
     if (local.current.text.length > 32768) { if (mounted.current) setError("INPUT_TEXT_TOO_LONG"); return; }
     const candidate: InputContentV1 = { inputId: original.draft?.inputId ?? crypto.randomUUID(), delivery: "prompt", text: local.current.text, materialSnapshotIds: [], binding };
     if (!original.draft && !candidate.text && !local.current.dirty) return original;
