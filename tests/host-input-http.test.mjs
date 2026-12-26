@@ -1,4 +1,5 @@
 import test from "node:test";
+import { inputDigest } from "../packages/host/input-contracts.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -74,6 +75,9 @@ test("paired HTTP can submit a saved new-session draft once and inspect its real
   const submitted = { type: "submitPrompt", target, requestId: "http-submit", input, expectedRevision: draft.revision, expectedInputRevision: draft.draft.revision };
   const first = await (await post("/api/input-command", submitted)).json(), duplicate = await (await post("/api/input-command", submitted)).json();
   assert.equal(first.taskId, duplicate.taskId); assert.equal(first.originDraftInputId, input.inputId);
+  assert.equal(first.originDraftContentDigest, inputDigest({ projectId: project.projectId, sessionId: null }, input));
+  const conflict = await post("/api/input-command", { ...submitted, input: { ...input, binding: { ...input.binding, resourceRevision: 1 } } });
+  assert.equal(conflict.status, 409); assert.equal((await conflict.json()).code, "REQUEST_ID_CONFLICT");
   for (let index = 0; index < 200; index++) {
     const queue = await (await post("/api/input-command", { type: "getInputs", target: { projectId: project.projectId, taskId: first.taskId } })).json();
     if (queue.queue?.items?.[0]?.state === "consumed") { assert.equal(queue.queue.items[0].consumedEntryId?.length > 0, true); break; }
@@ -81,4 +85,14 @@ test("paired HTTP can submit a saved new-session draft once and inspect its real
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
   assert.equal(launches, 1); assert.equal((await (await post("/api/input-command", { type: "getInputs", target })).json()).draft.draft, null);
+  // Receipts persisted by the previous version omit the new digest. The old
+  // request hash still binds the entire prompt, so an exact replay can enrich
+  // its receipt without a second execution or a new request-hash format.
+  delete host.tasks.tasks.get(first.taskId).originDraftContentDigest;
+  await host.tasks.persist();
+  const changed = await post("/api/input-command", { ...submitted, input: { ...input, text: input.text + " changed" } });
+  assert.equal(changed.status, 409); assert.equal((await changed.json()).code, "REQUEST_ID_CONFLICT");
+  const enriched = await (await post("/api/input-command", submitted)).json();
+  assert.equal(enriched.taskId, first.taskId); assert.equal(enriched.originDraftContentDigest, first.originDraftContentDigest);
+  assert.equal(launches, 1);
 });

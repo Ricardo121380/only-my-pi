@@ -36,7 +36,7 @@ export interface HostTask {
   mcp?: { protocol: 1; revision: number; enabled: boolean };
   settlement?: { aborted: boolean } | null;
   inputFeedback?: { inputId: string | null; source: "pi-prompt" | "omp-custom-message"; disposition: "handled" | "queued" | "started" }[] | null;
-  inputId?: string; originDraftInputId?: string; originDraftSessionId?: string | null;
+  inputId?: string; originDraftInputId?: string; originDraftSessionId?: string | null; originDraftContentDigest?: string;
   orchestration?: { maximumConcurrency: number | null; maximumChildren: number | null; totalChildren: number | null; writerUsed: boolean;
     budget: { scope: "process-child-delegations"; mainAgentIncluded: false; status: string; limits: Record<string, number | null>; used: Record<string, number | null> };
     children: { label: string; agent: string | null; status: string; toolCount: number | null; tokens: number | null; model?: string; accountId?: string }[] } | null;

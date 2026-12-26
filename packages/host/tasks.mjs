@@ -45,7 +45,7 @@ export class HostTasks extends EventEmitter {
     resourceRevision: task.resourceRevision ?? 0, settingsSnapshot: task.settingsSnapshot ?? null, settingsLoaded: task.settingsLoaded ?? null,
     ...(task.codemode ? { codemode: task.codemode } : {}), toolCalls: task.toolCalls ?? [],
     thinkingLevel: task.thinkingLevel ?? null, requestedThinkingLevel: task.requestedThinkingLevel ?? null, usage: task.usage ?? null,
-    mode: task.mode ?? "readonly", access: task.access ?? "inspect", approvals: task.approvals ?? [], orchestration: task.orchestration ?? null, sessionId: task.sessionId, settlement: task.settlement ?? null, inputFeedback: task.inputFeedback ?? null, ...(task.inputId ? { inputId: task.inputId, originDraftInputId: task.originDraftInputId, originDraftSessionId: task.originDraftSessionId } : {}), createdAt: task.createdAt, updatedAt: task.updatedAt, error: task.error ?? null, tool: task.tool ?? null }; }
+    mode: task.mode ?? "readonly", access: task.access ?? "inspect", approvals: task.approvals ?? [], orchestration: task.orchestration ?? null, sessionId: task.sessionId, settlement: task.settlement ?? null, inputFeedback: task.inputFeedback ?? null, ...(task.inputId ? { inputId: task.inputId, originDraftInputId: task.originDraftInputId, originDraftSessionId: task.originDraftSessionId, originDraftContentDigest: task.originDraftContentDigest } : {}), createdAt: task.createdAt, updatedAt: task.updatedAt, error: task.error ?? null, tool: task.tool ?? null }; }
   public(task) { return structuredClone({ ...this.summary(task), prompt: task.prompt, partial: task.partial ?? "", messages: task.messages.slice(-50).map((m) => ({ ...m, text: m.text.slice(0, 16384) })) }); }
   snapshot() { return [...this.tasks.values()].slice(-100).map((t) => this.summary(t)); }
   persist() {
@@ -58,7 +58,7 @@ export class HostTasks extends EventEmitter {
     this.emit("change", this.public(task));
     if (!this.checkpoint) this.checkpoint = setTimeout(() => { this.checkpoint = null; void this.persist().catch(() => { this.persistenceError = true; }); }, 250);
   }
-  /** @param {any} command @param {{inputRecord?: import('./contracts.d.ts').InputRecordV1; beforeRun?: (task: any) => Promise<import('./contracts.d.ts').InputRecordV1 | undefined>; submission?: {inputId:string; originDraftInputId:string; originDraftSessionId:string|null}; beforePrompt?: (task: any) => Promise<import('./contracts.d.ts').InputRecordV1>}} [options] */
+  /** @param {any} command @param {{inputRecord?: import('./contracts.d.ts').InputRecordV1; beforeRun?: (task: any) => Promise<import('./contracts.d.ts').InputRecordV1 | undefined>; submission?: {inputId:string; originDraftInputId:string; originDraftSessionId:string|null; originDraftContentDigest:string}; beforePrompt?: (task: any) => Promise<import('./contracts.d.ts').InputRecordV1>}} [options] */
   async start(command, { inputRecord, beforeRun, submission, beforePrompt } = {}) {
     if (this.deepseekOnly) requireDeepSeekModel(command.model);
     const mode = command.mode ?? "readonly";
@@ -69,7 +69,15 @@ export class HostTasks extends EventEmitter {
     if (this.persistenceError) throw hostError("HOST_STORAGE_FAILED", 503);
     const prior = this.requests.get(command.requestId);
     const requestDigest = createHash("sha256").update(JSON.stringify([command.projectId, command.model, command.prompt, ...(this.accounts ? [command.accountId] : []), ...(mode === "controlled" ? [mode] : []), ...(command.resumeSessionKey ? [command.resumeSessionKey] : []), ...(command.thinkingLevel !== undefined ? [{ thinkingLevel: command.thinkingLevel }] : []), ...(inputRecord ? [inputRecord.contentDigest] : []), ...(submission ? [submission.inputId, submission.originDraftInputId, submission.originDraftSessionId] : [])])).digest("hex");
-    const existing = (id) => { const task = this.tasks.get(id); if (task.requestDigest !== requestDigest) throw hostError("REQUEST_ID_CONFLICT", 409); return this.public(task); };
+    const existing = async (id) => {
+      const task = this.tasks.get(id);
+      if (task.requestDigest !== requestDigest || submission && task.originDraftContentDigest && task.originDraftContentDigest !== submission.originDraftContentDigest) throw hostError("REQUEST_ID_CONFLICT", 409);
+      // Retain the old request hash. An exact legacy replay proves its full
+      // text/binding through that hash; the controller also checks the stored
+      // resource revision and rejects materials before enriching this receipt.
+      if (submission && !task.originDraftContentDigest) { task.originDraftContentDigest = submission.originDraftContentDigest; await this.persist(); }
+      return this.public(task);
+    };
     if (prior) return existing(prior);
     if (this.tasks.size >= 1000 || this.workers.size >= 4) throw hostError("TASK_CAPACITY_REACHED", 429);
     const project = this.catalog.project(command.projectId);

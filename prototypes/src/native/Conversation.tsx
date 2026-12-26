@@ -5,7 +5,8 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { MessageView, SafeMarkdown } from "../../../webui/src/shared/Messages";
 import { api, errorText } from "../../../webui/src/shared/api";
 import { isTaskActive, type NativeSession } from "../../../webui/src/shared/useNativeSession";
-import type { HostTask, Message } from "../../../packages/host/contracts";
+import { useInputDraft } from "../../../webui/src/shared/useInputDraft";
+import type { HostTask, Message, InputBindingV1, InputScopeV1, InputTargetV1 } from "../../../packages/host/contracts";
 import type { ThinkingLevel } from "../../../packages/accounts/contracts";
 import { fieldClass, NativeTheme, Notice, Tip } from "./ui";
 import { NativeInputs } from "./NativeInputs";
@@ -29,44 +30,99 @@ export function ModelFields({ session: c, disabled = false, onChoose }: { sessio
       <option value="">选择模型</option>{a.models.map(model => <option key={model.id} value={model.id}>{model.name}</option>)}
     </select></label>
     {!!levels.length && <label className="block space-y-1 text-[12px] text-muted-foreground"><span>思考强度</span><select aria-label="推理强度" className={fieldClass} value={a.thinkingLevel ?? ""} disabled={disabled} onChange={e => a.setThinkingLevel(e.target.value ? e.target.value as ThinkingLevel : null)}>
-      <option value="">模型默认</option>{levels.map(level => <option key={level} value={level}>{level}</option>)}
+      <option value="">选择思考强度</option>{levels.map(level => <option key={level} value={level}>{level}</option>)}
     </select></label>}
   </div>;
 }
 
-export function NativeComposer({ session: c, confirmed, onChoose }: { session: NativeSession; confirmed: boolean; onChoose: (confirmed: boolean) => void }) {
-  const theme = useContext(NativeTheme), [text, setText] = useState(""), [mode, setMode] = useState<"readonly" | "controlled">("readonly");
-  const [modelOpen, setModelOpen] = useState(false), [sending, setSending] = useState(false);
-  const area = useRef<HTMLTextAreaElement>(null), composing = useRef(false), busy = useRef(false), revision = useRef(0);
-  const submitted = useRef<{ text: string; revision: number } | null>(null), seenSuggestion = useRef("");
+type ComposerProps = { session: NativeSession; confirmed: boolean; onChoose: (confirmed: boolean) => void };
+export function NativeComposer(props: ComposerProps) {
+  const c = props.session, sessionId = c.visibleTask?.sessionId ?? c.selectedSession?.sessionId ?? null;
+  if (c.selectedKey && !c.selectedSession || c.taskId && !c.visibleTask?.sessionId) return <div className="flex items-center justify-between gap-3 px-5 py-4 text-[12px] text-muted-foreground">
+    <p role="status">{c.visibleTask && !isTaskActive(c.visibleTask.status) ? "任务已结束，未建立原生会话。可新建会话继续。" : "正在确认会话输入范围…"}</p>
+    {isTaskActive(c.visibleTask?.status) && <Button type="button" size="sm" variant="outline" aria-label={c.visibleTask?.status === "cancelling" ? "正在停止" : "停止"} disabled={!c.connected || c.visibleTask?.status === "cancelling"} onClick={() => void c.stop()}>{c.visibleTask?.status === "cancelling" ? "正在停止" : "停止"}</Button>}
+  </div>;
+  const target: InputTargetV1 = c.visibleTask?.sessionId ? { projectId: c.projectId, taskId: c.visibleTask.taskId } : { projectId: c.projectId, sessionKey: c.selectedKey || null };
+  const scope = { projectId: c.projectId, sessionId };
+  return <PersistentComposer key={JSON.stringify([c.projectId, sessionId])} {...props} target={target} scope={scope} />;
+}
+
+function PersistentComposer({ session: c, confirmed, onChoose, target, scope }: ComposerProps & { target: InputTargetV1; scope: InputScopeV1 }) {
+  const theme = useContext(NativeTheme), [mode, setMode] = useState<"readonly" | "controlled">("readonly");
+  const draft = useInputDraft(target, scope, c.connected && !!c.project?.available && (!c.selectedKey || c.historyReady), c.host.inputRevision);
+  const { text } = draft;
+  const [modelOpen, setModelOpen] = useState(false), sending = draft.busy;
+  const [restoring, setRestoring] = useState<InputBindingV1 | null>(null);
+  const area = useRef<HTMLTextAreaElement>(null), composing = useRef(false), revision = useRef(0);
+  const seenSuggestion = useRef(""), followed = useRef("");
   const inputTask = c.currentSummary;
   const inputs = !!inputTask?.sessionId && c.snapshot?.capabilities?.inputs?.protocol === 1 && c.snapshot.capabilities.inputs.resourceRevision === 0;
   const [inputGate, setInputGate] = useState<{ taskId: string; blocked: boolean } | null>(null);
   const inputBlocked = inputs && (inputGate?.taskId !== inputTask?.taskId || inputGate?.blocked !== false);
   const onInputBlocked = useCallback((blocked: boolean) => setInputGate({ taskId: inputTask?.taskId ?? "", blocked }), [inputTask?.taskId]);
-  const onInputAccepted = useCallback((accepted: string, version: number) => { if (!composing.current && revision.current === version) { revision.current++; setText(current => current === accepted ? "" : current); } }, []);
+  const latestDraft = useRef(draft); latestDraft.current = draft;
+  const onInputAccepted = useCallback((accepted: string, version: number) => {
+    if (!composing.current && revision.current === version && latestDraft.current.text === accepted) { revision.current++; latestDraft.current.change(""); }
+  }, []);
   const running = isTaskActive(c.visibleTask?.status), controlled = c.snapshot?.capabilities?.controlled === true;
-  const disabled = !c.connected || !!c.taskId || !c.project?.available || !!c.pending || !!c.selectedKey && !c.armed || inputBlocked;
+  const locked = !draft.ready || draft.blocked || draft.conflict;
+  const disabled = !c.connected || !!c.taskId || !c.project?.available || !!c.pending || !!c.selectedKey && !c.armed || inputBlocked || locked;
   const model = c.account.models.find(m => m.id === c.account.selectedModel);
+  const levels = model?.thinkingLevels ?? [];
+  // A durable input needs a concrete binding. Pi's ambient default can depend
+  // on project settings and history; never silently reinterpret it as "off".
+  const thinking = levels.length ? c.account.thinkingLevel : "off";
+  const binding: InputBindingV1 | null = model && c.account.accountId && thinking && (!levels.length || levels.includes(thinking)) ? { accountId: c.account.accountId, modelId: model.id, thinking, mode: controlled ? mode : "readonly", resourceRevision: 0 } : null;
+  const savingBinding = confirmed ? binding : draft.draft?.draft?.binding ?? null;
+  const savingBindingKey = JSON.stringify(savingBinding);
+  const remembered = draft.draft?.draft?.binding ?? (c.selectedKey && inputTask?.accountId && inputTask.thinkingLevel ? { accountId: inputTask.accountId, modelId: inputTask.model, thinking: inputTask.thinkingLevel, mode: inputTask.mode ?? "readonly", resourceRevision: inputTask.resourceRevision ?? 0 } : null);
+  const rememberedAccount = remembered && (c.account.accounts?.cliReference.accountId === remembered.accountId || c.account.accounts?.accounts.some(a => a.accountId === remembered.accountId));
+  useEffect(() => {
+    if (!restoring || c.account.accountId !== restoring.accountId || !c.account.models.length) return;
+    const model = c.account.models.find(m => m.id === restoring.modelId);
+    const levels = model?.thinkingLevels ?? [];
+    if (model && (levels.includes(restoring.thinking) || !levels.length && restoring.thinking === "off")) {
+      c.account.selectModel(model.id); c.account.setThinkingLevel(restoring.thinking);
+      setMode(restoring.mode); onChoose(true);
+    } else c.setError("原草稿或历史的模型或思考强度已不可用，请重新选择后确认。");
+    setRestoring(null);
+  }, [restoring, c.account.accountId, c.account.models]);
+  const flush = useRef(() => {});
+  flush.current = () => { if (savingBinding) void draft.save(savingBinding); };
+  useEffect(() => () => flush.current(), []);
+  useEffect(() => {
+    if (!savingBinding || !draft.dirty || !draft.ready || draft.busy || draft.blocked || draft.conflict || composing.current || !c.connected) return;
+    const timer = setTimeout(() => void draft.save(savingBinding), 250); return () => clearTimeout(timer);
+  }, [text, savingBindingKey, draft.ready, draft.busy, draft.blocked, draft.conflict, draft.dirty, c.connected]);
+  useEffect(() => {
+    if (draft.accepted?.follow && followed.current !== draft.accepted.task.taskId) { followed.current = draft.accepted.task.taskId; c.viewTask(draft.accepted.task); }
+  }, [draft.accepted]);
+  function change(value: string) { revision.current++; draft.change(value); }
   function applySuggestion() {
     if (!c.suggestion || composing.current || seenSuggestion.current === c.suggestion.id) return;
-    seenSuggestion.current = c.suggestion.id; revision.current++;
-    setText(current => current.trim() ? `${current}\n\n${c.suggestion!.text}` : c.suggestion!.text); area.current?.focus();
+    seenSuggestion.current = c.suggestion.id;
+    change(text.trim() ? `${text}\n\n${c.suggestion.text}` : c.suggestion.text); area.current?.focus();
   }
   useEffect(applySuggestion, [c.suggestion]);
-  useEffect(() => {
-    if (c.acknowledged && submitted.current?.text === c.acknowledged.prompt) {
-      if (submitted.current.revision === revision.current) setText("");
-      submitted.current = null;
-    }
-  }, [c.acknowledged]);
   async function send() {
-    if (busy.current || composing.current || disabled || running || !confirmed || !text.trim() || !model || !c.account.accountId) return;
-    busy.current = true; setSending(true); const version = revision.current; submitted.current = { text, revision: version };
-    try { await c.send(text, controlled ? mode : "readonly"); if (revision.current === version) setText(""); }
-    catch { /* The controller preserves the request identity, draft and error. */ }
-    finally { busy.current = false; setSending(false); }
+    if (composing.current || disabled || running || !confirmed || !text.trim() || text.length > 32768 || !binding) return;
+    try { await draft.submit(binding); }
+    catch (cause) { c.setError(errorText(cause)); }
   }
+  const draftErrors: Record<string, string> = {
+    INPUT_REVISION_CONFLICT: "另一窗口已修改草稿。本窗内容已保留，请比较后选择。",
+    INPUT_RESULT_UNCONFIRMED: "操作结果待核对，原输入与编号已保留，不会自动重发。",
+    INPUT_SUBMISSION_NOT_FOUND: "尚未查到这条提交。请再次核对，或明确重试同一请求。",
+    INPUT_SCOPE_MISMATCH: "草稿所属会话无法确认，原文已保留，请核对会话。",
+    INPUT_RESPONSE_INVALID: "Host 返回的输入身份无法确认，原文已保留，请核对。",
+    INPUT_STATE_INVALID: "Host 草稿文件损坏，原文件和本窗文字已保留。请先恢复文件，再核对草稿。",
+    MALFORMED_JSON: "Host 草稿文件损坏，原文件和本窗文字已保留。请先恢复文件，再核对草稿。",
+    INPUT_LOCAL_RECOVERY_INVALID: "本窗恢复记录损坏，记录已保留。请核对 Host 草稿与任务后处理。",
+    INPUT_LOCAL_STORAGE_UNAVAILABLE: "浏览器暂时无法保存恢复记录，请保持页面打开并核对 Host 草稿。",
+    INPUT_TEXT_TOO_LONG: "输入超过 32,768 字符，原文已保留，请缩短后再保存或发送。",
+    INPUT_RECONCILIATION_REQUIRED: "输入或执行状态待核对，暂停新的提交。",
+    INPUT_ID_CONFLICT: "这份草稿已有提交记录，请先查看任务；修改草稿后才会形成新输入。",
+  };
   return <form className="relative shrink-0 px-5 pt-3 pb-4" onSubmit={e => { e.preventDefault(); void send(); }}>
     <NativeAgents task={c.visibleTask} />
     {c.selectedKey && <div className="mx-auto mb-3 flex max-w-[660px] items-center justify-between gap-3 rounded-xl bg-muted px-3 py-2 text-[12.5px]">
@@ -80,7 +136,7 @@ export function NativeComposer({ session: c, confirmed, onChoose }: { session: N
       <textarea ref={area} id="native-prompt" aria-label="回复 Pi" value={text} rows={2} maxLength={32768}
         placeholder={running ? "正在执行，你可以先准备下一条消息" : "回复 Pi，Enter 发送，Shift+Enter 换行"}
         className="block w-full resize-none bg-transparent font-read text-[16px] leading-relaxed outline-none placeholder:text-muted-foreground/80"
-        onChange={e => { revision.current++; setText(e.target.value); }} onCompositionStart={() => { composing.current = true; }} onCompositionEnd={() => { composing.current = false; applySuggestion(); }}
+        onChange={e => change(e.target.value)} onCompositionStart={() => { composing.current = true; draft.composing(true); }} onCompositionEnd={e => { composing.current = false; if (e.currentTarget.value !== text) change(e.currentTarget.value); draft.composing(false); applySuggestion(); flush.current(); }}
         onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !composing.current) { e.preventDefault(); void send(); } }} />
       <div className="mt-2 flex flex-wrap items-center gap-1">
         <Tip label="文件引用将在后续接入"><span><Button type="button" size="icon" variant="ghost" className="size-8 rounded-full" disabled aria-label="引用文件暂不可用"><AtSign className="size-4" /></Button></span></Tip>
@@ -98,12 +154,26 @@ export function NativeComposer({ session: c, confirmed, onChoose }: { session: N
           <Button type="button" size="sm" variant="outline" className="w-full rounded-full" onClick={() => setModelOpen(false)}>完成选择</Button>
         </PopoverContent></Popover>
         {running ? <Tip label="停止当前任务，等待执行进程退出"><Button type="button" size="icon" variant="outline" className="size-8 rounded-full" aria-label={c.visibleTask?.status === "cancelling" ? "正在停止" : "停止"} disabled={c.visibleTask?.status === "cancelling" || !c.connected} onClick={() => void c.stop()}><Square className="size-3 fill-current" /></Button></Tip>
-          : <Button type="submit" size="icon" className="size-8 rounded-full" aria-label={sending ? "正在提交" : "发送"} disabled={disabled || sending || !confirmed || !c.account.accountId || !model || !text.trim()}>{sending ? <Loader2 className="size-4 animate-spin" /> : <ArrowUp className="size-4" />}</Button>}
+          : <Button type="submit" size="icon" className="size-8 rounded-full" aria-label={sending ? "正在提交" : "发送"} disabled={disabled || sending || !confirmed || !binding || !text.trim() || text.length > 32768}>{sending ? <Loader2 className="size-4 animate-spin" /> : <ArrowUp className="size-4" />}</Button>}
       </div>
       <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-muted-foreground">
         <span>{controlled && mode === "controlled" ? "只读起步，修改仍需明确审批" : "只读工具，不修改项目"}</span>
         {!confirmed && model && <span>上次用的是 {model.name} <button type="button" className="text-primary underline" onClick={() => onChoose(true)}>使用</button></span>}
+        {confirmed && model && !binding && <button type="button" className="text-primary underline" onClick={() => setModelOpen(true)}>请选择本次输入的思考强度</button>}
       </div>
+      {remembered && !running && !confirmed && <p className="mt-2 text-[11.5px] text-muted-foreground">{draft.draft?.draft ? "草稿" : "历史"}使用 {remembered.modelId}。{rememberedAccount ? <button type="button" className="text-primary underline" disabled={!c.connected || sending} onClick={() => { c.account.selectAccount(remembered.accountId); setRestoring(remembered); setModelOpen(true); }}>使用此账号与模型</button> : "原账号已不可用，请重新选择。"}</p>}
+    </div>
+    <div className="mx-auto mt-2 max-w-[660px] space-y-2 text-[11.5px] text-muted-foreground" aria-label="草稿与提交">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1"><span role="status">{draft.blocked ? "结果待核对，不自动重发" : draft.busy ? "正在保存或提交…" : draft.conflict ? "草稿版本冲突" : !c.connected ? "已保留本窗草稿，连接恢复后核对" : !draft.ready ? "正在读取草稿" : draft.dirty ? savingBinding ? "正在保存草稿…" : "草稿保留在本窗，选择账号和模型后保存到 Host" : "草稿已保存"}</span>
+        <button type="button" className="text-primary underline disabled:opacity-50" disabled={!c.connected || locked || draft.busy || !savingBinding || text.length > 32768} onClick={() => savingBinding && void draft.save(savingBinding)}>保存草稿</button>
+        <button type="button" className="underline disabled:opacity-50" disabled={!c.connected || locked || draft.busy} onClick={() => void draft.clear()}>清空草稿</button>
+        <button type="button" className="text-primary underline disabled:opacity-50" disabled={!c.connected} onClick={() => void draft.refresh(true)}>{draft.pendingType === "submitPrompt" ? "核对提交结果" : "核对草稿"}</button>
+        {draft.blocked && <button type="button" className="text-primary underline disabled:opacity-50" disabled={!c.connected || draft.busy} onClick={() => void draft.retry()}>重试同一请求</button>}
+      </div>
+      {(draft.error || text.length > 32768) && <Notice error>{draftErrors[text.length > 32768 ? "INPUT_TEXT_TOO_LONG" : draft.error] ?? errorText(new Error(draft.error))}</Notice>}
+      {draft.conflict && <Notice><p>Host 草稿：</p><pre className="max-h-28 overflow-auto whitespace-pre-wrap break-words">{draft.draft?.draft?.text || "（空）"}</pre><div className="mt-2 flex flex-wrap gap-3"><button type="button" className="text-primary underline" onClick={draft.adopt}>采用 Host 草稿</button><button type="button" className="text-primary underline" onClick={draft.keepLocal}>保留本窗内容，采用当前版本</button></div></Notice>}
+      {!draft.accepted && draft.submitted && draft.draft?.draft?.inputId === draft.submitted.inputId && <Notice>这份原稿已有提交记录，尚未确认是否消费。<button type="button" className="ml-2 text-primary underline" onClick={() => c.navigate(c.projectId, draft.submitted!.taskId)}>查看已提交任务</button><details className="mt-2"><summary>查看保留的原稿</summary><pre className="max-h-28 overflow-auto whitespace-pre-wrap">{draft.draft.draft.text}</pre><button type="button" className="text-primary underline" onClick={() => change(draft.draft!.draft!.text)}>复制原稿为新草稿</button></details></Notice>}
+      {draft.accepted && !draft.accepted.follow && <Notice>Host 已接受提交；Pi 消费状态见任务回执。<button type="button" className="ml-2 text-primary underline" onClick={() => c.viewTask(draft.accepted!.task)}>查看已提交任务</button></Notice>}
     </div>
     {inputs && inputTask && <NativeInputs key={inputTask.taskId} task={inputTask} inputRevision={c.host.inputRevision} connected={c.connected} text={text} textVersion={revision.current} isComposing={() => composing.current} onAccepted={onInputAccepted} onBlocked={onInputBlocked} />}
   </form>;
